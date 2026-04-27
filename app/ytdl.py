@@ -383,6 +383,31 @@ class Download:
             cls.manager.shutdown()
             cls.manager = None
 
+    @classmethod
+    def _get_manager(cls):
+        # multiprocessing.Manager spawns a subprocess that owns the shared-state
+        # socket.  If that subprocess dies (OOM, signal, etc.), every later
+        # .Queue()/.dict()/etc. call raises FileNotFoundError on the gone
+        # socket.  Without this liveness check, the class-level singleton would
+        # stay non-None and the app would refuse all further downloads until
+        # restarted.
+        manager = cls.manager
+        if manager is not None:
+            proc = getattr(manager, '_process', None)
+            if proc is None or not proc.is_alive():
+                log.error(
+                    "Download manager subprocess is dead (pid=%s); recreating",
+                    getattr(proc, 'pid', None),
+                )
+                try:
+                    manager.shutdown()
+                except Exception:
+                    pass
+                cls.manager = None
+        if cls.manager is None:
+            cls.manager = multiprocessing.Manager()
+        return cls.manager
+
     def __init__(self, download_dir, temp_dir, output_template, output_template_chapter, quality, format, ytdl_opts, info):
         self.download_dir = download_dir
         self.temp_dir = temp_dir
@@ -502,9 +527,19 @@ class Download:
 
     async def start(self, notifier):
         log.info(f"Preparing download for: {self.info.title}")
-        if Download.manager is None:
-            Download.manager = multiprocessing.Manager()
-        self.status_queue = Download.manager.Queue()
+        manager = Download._get_manager()
+        try:
+            self.status_queue = manager.Queue()
+        except (FileNotFoundError, ConnectionRefusedError, EOFError, BrokenPipeError) as exc:
+            # Manager died between the liveness check above and the .Queue()
+            # call — recreate once before giving up.
+            log.error(
+                "Manager Queue() raised %s; recreating manager and retrying",
+                type(exc).__name__,
+            )
+            Download.manager = None
+            manager = Download._get_manager()
+            self.status_queue = manager.Queue()
         self.proc = multiprocessing.Process(target=self._download)
         self.proc.start()
         self.loop = asyncio.get_running_loop()
